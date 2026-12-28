@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/bsmg/BSIPA-MetadataFileSchema/master/Schema.json",
+  "id": "NoteCutKeypress",
+  "name": "NoteCutKeypress",
+  "author": "uchytka",
+  "version": "1.0.0",
+  "description": "Simulates a keyboard key press on every successful note cut (for Bongo Cat and similar tools).",
+  "gameVersion": "1.40.8",
+  "dependsOn": {
+    "BSIPA": "^4.3.0",
+    "SiraUtil": "^3.1.0"
+  },
+  "loadAfter": [
+    "SiraUtil"
+  ],
+  "misc": {
+    "plugin-hint": "NoteCutKeypress.Plugin"
+  }
+}
