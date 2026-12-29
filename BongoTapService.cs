@@ -1,227 +1,326 @@
 using System;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace NoteCutKeypress
 {
     /// <summary>
-    /// Delivers note-cut taps to Steam Bongo Cat.
-    ///
-    /// Primary: keyboard edges matching WinKeyHook.ProcessInput
-    ///   (GetAsyncKeyState must read exactly -32768 / 0x8000 while was-up).
-    /// Secondary: named pipe used by The Farmer Was Replaced
-    ///   (server "BongoCatxTheFarmerWasReplaced", StreamString protocol).
+    /// Game thread only Bump()s.
+    /// Background worker delivers taps to Bongo Cat two ways:
+    /// 1) named pipe BongoCatxTheFarmerWasReplaced (same as The Farmer Was Replaced)
+    /// 2) keyboard F13–F20 with a long hold Bongo's GetAsyncKeyState poll can see
     /// </summary>
     internal sealed class BongoTapService : IDisposable
     {
-        public const string PipeName = "BongoCatxTheFarmerWasReplaced";
+        private const string PipeName = "BongoCatxTheFarmerWasReplaced";
+        private const int MaxPending = 8000;
+        private const uint InputKeyboard = 1;
+        private const uint KeyUpFlag = 0x0002;
 
-        private readonly object _lock = new object();
+        // F13–F20
+        private static readonly byte[] Keys = { 0x7C, 0x7D, 0x7E, 0x7F, 0x80, 0x81, 0x82, 0x83 };
+
         private int _pending;
-        private int _sentTotal;
+        private int _bumped;
+        private int _delivered;
+        private int _dropped;
+        private int _keyIndex;
 
-        private CancellationTokenSource _cts;
-        private Task _pipeTask;
-        private Task _pumpTask;
-
-        private volatile NamedPipeServerStream _client;
+        private volatile bool _run;
         private volatile bool _pipeConnected;
+        private NamedPipeServerStream _pipe;
 
-        public bool PipeConnected => _pipeConnected;
+        private Thread _worker;
+        private Thread _pipeThread;
+        private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        private readonly object _pipeWriteLock = new object();
 
         public void Start()
         {
-            if (_cts != null)
+            if (_run)
                 return;
 
-            _cts = new CancellationTokenSource();
-            var token = _cts.Token;
-
-            _pipeTask = Task.Run(() => PipeAcceptLoop(token), token);
-            _pumpTask = Task.Run(() => PumpLoop(token), token);
-
-            Plugin.Log?.Info("BongoTapService started (keyboard primary + Farmer pipe).");
+            _run = true;
+            _pipeThread = StartThread(PipeLoop, "NoteCutKeypress.Pipe");
+            _worker = StartThread(WorkerLoop, "NoteCutKeypress.Worker");
+            Plugin.Log?.Info("NoteCutKeypress feeder started (pipe + keyboard F13-F20).");
         }
 
-        public void EnqueueTap(int count = 1)
+        public void Bump()
         {
-            if (count <= 0)
+            Interlocked.Increment(ref _bumped);
+            int n = Interlocked.Increment(ref _pending);
+            if (n > MaxPending)
+            {
+                Interlocked.Decrement(ref _pending);
+                Interlocked.Increment(ref _dropped);
                 return;
-
-            lock (_lock)
-            {
-                if (_pending > 400)
-                    return;
-                _pending += count;
             }
+
+            _wake.Set();
         }
 
-        private async Task PumpLoop(CancellationToken token)
+        private void WorkerLoop()
         {
-            // Warmup: a couple of taps a few seconds after start so you can
-            // verify Bongo without playing a map (only if still idle).
-            try { await Task.Delay(2500, token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
-
-            while (!token.IsCancellationRequested)
+            while (_run)
             {
-                int batch;
-                lock (_lock)
+                if (Volatile.Read(ref _pending) <= 0)
                 {
-                    if (_pending <= 0)
+                    _wake.WaitOne(250);
+                    continue;
+                }
+
+                // Prefer pipe: one write can carry many taps, no fake keys.
+                if (_pipeConnected)
+                {
+                    int pending = Volatile.Read(ref _pending);
+                    int batch = pending > 32 ? 32 : pending;
+                    if (batch > 0 && TryWritePipe(batch))
                     {
-                        batch = 0;
-                    }
-                    else
-                    {
-                        // One tap per cycle keeps clean key edges and stays
-                        // well under Bongo's multiplayer 8-per-frame drop.
-                        batch = 1;
-                        _pending--;
+                        Interlocked.Add(ref _pending, -batch);
+                        int d = Interlocked.Add(ref _delivered, batch);
+                        if (d <= 5 || d % 50 == 0)
+                            LogStats("pipe");
+                        // Bongo reads about every 90 ms; keep a little headroom.
+                        Thread.Sleep(20);
+                        continue;
                     }
                 }
 
-                if (batch > 0)
+                if (Interlocked.Decrement(ref _pending) < 0)
                 {
-                    // 1) Keyboard – what Bongo actually polls every ~16 ms.
-                    KeyboardSimulator.TapKeyBlockingReliable();
+                    Interlocked.Increment(ref _pending);
+                    continue;
+                }
 
-                    // 2) Pipe – same protocol as The Farmer Was Replaced (bonus).
-                    if (_pipeConnected)
-                        TrySendPipe(batch);
+                TapKeyboard();
+                int delivered = Interlocked.Increment(ref _delivered);
+                if (delivered <= 5 || delivered % 50 == 0)
+                    LogStats("key");
+            }
+        }
 
-                    int total = Interlocked.Increment(ref _sentTotal);
-                    if (total <= 5 || total % 25 == 0)
+        /// <summary>
+        /// Same dual injection that first registered in Bongo Cat:
+        /// SendInput + keybd_event, hold long enough for two 16 ms polls.
+        /// </summary>
+        private void TapKeyboard()
+        {
+            byte vk = Keys[Math.Abs(Interlocked.Increment(ref _keyIndex)) % Keys.Length];
+            ushort scan = (ushort)MapVirtualKey(vk, 0);
+
+            uint down = SendKey(vk, scan, false);
+            keybd_event(vk, (byte)scan, 0, UIntPtr.Zero);
+
+            // Bongo: first poll may see 0x8001 and ignore; need a later poll at exactly 0x8000.
+            Thread.Sleep(50);
+
+            short state = GetAsyncKeyState(vk);
+            if ((Interlocked.CompareExchange(ref _delivered, 0, 0) < 3))
+                Plugin.Log?.Info($"key down vk=0x{vk:X2} send={down} async=0x{(ushort)state:X4}");
+
+            SendKey(vk, scan, true);
+            keybd_event(vk, (byte)scan, KeyUpFlag, UIntPtr.Zero);
+            Thread.Sleep(10);
+
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+            {
+                keybd_event(vk, (byte)scan, KeyUpFlag, UIntPtr.Zero);
+                Thread.Sleep(5);
+            }
+        }
+
+        private uint SendKey(byte vk, ushort scan, bool keyUp)
+        {
+            var input = new INPUT
+            {
+                type = InputKeyboard,
+                U = new InputUnion
+                {
+                    ki = new KEYBDINPUT
                     {
-                        Plugin.Log?.Info(
-                            $"Tap #{total} sent (pipe={_pipeConnected}, pending={Pending}).");
+                        wVk = vk,
+                        wScan = scan,
+                        dwFlags = keyUp ? KeyUpFlag : 0u,
+                        time = 0,
+                        dwExtraInfo = IntPtr.Zero
                     }
                 }
-
-                try
-                {
-                    // ≥2 Bongo poll intervals (16ms) + margin so state hits -32768
-                    // and then returns to 0 before the next edge.
-                    await Task.Delay(batch > 0 ? 45 : 10, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-            }
+            };
+            var arr = new[] { input };
+            return SendInput(1, arr, Marshal.SizeOf(typeof(INPUT)));
         }
 
-        private int Pending
+        private bool TryWritePipe(int tapCount)
         {
-            get { lock (_lock) return _pending; }
-        }
-
-        private async Task PipeAcceptLoop(CancellationToken token)
-        {
-            while (!token.IsCancellationRequested)
-            {
-                NamedPipeServerStream server = null;
-                try
-                {
-                    // Match Bongo client: InOut + async. Allow any local user to connect.
-                    var security = new PipeSecurity();
-                    security.AddAccessRule(new PipeAccessRule(
-                        new SecurityIdentifier(WellKnownSidType.WorldSid, null),
-                        PipeAccessRights.FullControl,
-                        AccessControlType.Allow));
-
-                    server = new NamedPipeServerStream(
-                        PipeName,
-                        PipeDirection.InOut,
-                        1,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous,
-                        0,
-                        0,
-                        security);
-
-                    Plugin.Log?.Info($"Named pipe '{PipeName}' listening...");
-                    await Task.Factory.FromAsync(
-                        server.BeginWaitForConnection,
-                        server.EndWaitForConnection,
-                        null).ConfigureAwait(false);
-
-                    if (token.IsCancellationRequested)
-                        break;
-
-                    _client = server;
-                    _pipeConnected = true;
-                    Plugin.Log?.Info("Bongo Cat CONNECTED via named pipe.");
-
-                    while (!token.IsCancellationRequested && server.IsConnected)
-                        await Task.Delay(500, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Log?.Warn($"Pipe server: {ex.GetType().Name}: {ex.Message}");
-                }
-                finally
-                {
-                    _pipeConnected = false;
-                    _client = null;
-                    try { server?.Dispose(); } catch { /* ignore */ }
-                }
-
-                try { await Task.Delay(1000, token).ConfigureAwait(false); }
-                catch (OperationCanceledException) { break; }
-            }
-        }
-
-        /// <summary>StreamString.WriteString compatible (big-endian length + UTF-16LE).</summary>
-        private bool TrySendPipe(int tapCount)
-        {
-            var stream = _client;
+            var stream = _pipe;
             if (stream == null || !stream.IsConnected)
             {
                 _pipeConnected = false;
                 return false;
             }
 
-            try
+            lock (_pipeWriteLock)
             {
-                // Bongo: _taps += int.Parse(text);
-                byte[] payload = Encoding.Unicode.GetBytes(tapCount.ToString());
-                int num = Math.Min(payload.Length, 65535);
-                stream.WriteByte((byte)(num / 256));
-                stream.WriteByte((byte)(num & 0xFF));
-                stream.Write(payload, 0, num);
-                stream.Flush();
-                return true;
+                try
+                {
+                    // StreamString.WriteString: BE length + UTF-16LE text
+                    byte[] payload = Encoding.Unicode.GetBytes(tapCount.ToString());
+                    int n = payload.Length > 65535 ? 65535 : payload.Length;
+                    stream.WriteByte((byte)(n / 256));
+                    stream.WriteByte((byte)(n & 0xFF));
+                    stream.Write(payload, 0, n);
+                    stream.Flush();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log?.Warn($"Pipe write failed: {ex.Message}");
+                    _pipeConnected = false;
+                    return false;
+                }
             }
-            catch (Exception ex)
+        }
+
+        private void PipeLoop()
+        {
+            while (_run)
             {
-                Plugin.Log?.Debug($"Pipe write failed: {ex.Message}");
-                _pipeConnected = false;
-                try { stream.Dispose(); } catch { /* ignore */ }
-                _client = null;
-                return false;
+                NamedPipeServerStream server = null;
+                try
+                {
+                    var security = new PipeSecurity();
+                    security.AddAccessRule(new PipeAccessRule(
+                        new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                        PipeAccessRights.FullControl,
+                        AccessControlType.Allow));
+
+                    // Match Bongo client: InOut, async, anonymous.
+                    server = new NamedPipeServerStream(
+                        PipeName,
+                        PipeDirection.InOut,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous,
+                        4096,
+                        4096,
+                        security);
+
+                    Plugin.Log?.Info($"Listening on pipe '{PipeName}' (start Bongo Cat if it is not running)...");
+                    server.WaitForConnection();
+                    if (!_run)
+                        break;
+
+                    _pipe = server;
+                    _pipeConnected = true;
+                    Plugin.Log?.Info("Bongo Cat CONNECTED on named pipe.");
+                    _wake.Set();
+
+                    while (_run && server.IsConnected)
+                        Thread.Sleep(400);
+                }
+                catch (Exception ex)
+                {
+                    if (_run)
+                        Plugin.Log?.Debug($"Pipe accept: {ex.Message}");
+                }
+                finally
+                {
+                    _pipeConnected = false;
+                    _pipe = null;
+                    try { server?.Dispose(); } catch { /* ignore */ }
+                }
+
+                if (_run)
+                    Thread.Sleep(1000);
             }
+        }
+
+        private void LogStats(string via)
+        {
+            Plugin.Log?.Info(
+                $"{via}: bumped={_bumped} delivered={_delivered} pending={_pending} dropped={_dropped} pipe={_pipeConnected}");
+        }
+
+        private static Thread StartThread(ThreadStart body, string name)
+        {
+            var t = new Thread(body)
+            {
+                IsBackground = true,
+                Name = name,
+                Priority = ThreadPriority.Normal
+            };
+            t.Start();
+            return t;
         }
 
         public void Dispose()
         {
-            try { _cts?.Cancel(); } catch { /* ignore */ }
-            try { _pipeTask?.Wait(800); } catch { /* ignore */ }
-            try { _pumpTask?.Wait(800); } catch { /* ignore */ }
-            _pipeConnected = false;
-            try { _client?.Dispose(); } catch { /* ignore */ }
-            _client = null;
-            try { _cts?.Dispose(); } catch { /* ignore */ }
-            _cts = null;
-            Plugin.Log?.Info($"BongoTapService stopped. SentTotal={_sentTotal}.");
+            _run = false;
+            _wake.Set();
+            try { _pipe?.Dispose(); } catch { /* ignore */ }
+            try { _worker?.Join(600); } catch { /* ignore */ }
+            try { _pipeThread?.Join(600); } catch { /* ignore */ }
+            LogStats("stopped");
+            _wake.Dispose();
         }
+
+        #region Win32
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public InputUnion U;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct InputUnion
+        {
+            [FieldOffset(0)] public MOUSEINPUT mi;
+            [FieldOffset(0)] public KEYBDINPUT ki;
+            [FieldOffset(0)] public HARDWAREINPUT hi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int dx, dy;
+            public uint mouseData, dwFlags, time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk, wScan;
+            public uint dwFlags, time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HARDWAREINPUT
+        {
+            public uint uMsg;
+            public ushort wParamL, wParamH;
+        }
+
+        #endregion
     }
 }

@@ -2,9 +2,9 @@
   "$schema": "https://raw.githubusercontent.com/bsmg/BSIPA-MetadataFileSchema/master/Schema.json",
   "id": "NoteCutKeypress",
   "name": "NoteCutKeypress",
-  "author": "uchytka",
+  "author": "Jakub Uchytil",
   "version": "1.0.0",
-  "description": "Simulates a keyboard key press on every successful note cut (for Bongo Cat and similar tools).",
+  "description": "On each successful note cut, sends one tap to Steam Bongo Cat from a background thread. No UI.",
   "gameVersion": "1.40.8",
   "dependsOn": {
     "BSIPA": "^4.3.0",

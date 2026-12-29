@@ -18,11 +18,8 @@ namespace NoteCutKeypress
         {
             Log = logger;
             ModConfig = conf.Generated<PluginConfig>();
-
             zenjector.UseLogger(logger);
             zenjector.Install<GameplayInstaller>(Location.Player);
-
-            Log.Info("NoteCutKeypress initializing (target BS 1.40.8).");
         }
 
         [OnStart]
@@ -30,11 +27,7 @@ namespace NoteCutKeypress
         {
             Taps = new BongoTapService();
             Taps.Start();
-
-            Log.Info(
-                $"NoteCutKeypress started. Enabled={ModConfig?.Enabled}, " +
-                $"keys L={ModConfig?.LeftHandKey}/R={ModConfig?.RightHandKey} " +
-                "(used only as keyboard fallback; prefer Bongo named pipe).");
+            Log?.Info("NoteCutKeypress started. Cuts are counted off the render path.");
         }
 
         [OnExit]
